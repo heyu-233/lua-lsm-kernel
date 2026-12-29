@@ -9,6 +9,8 @@
 
 #include "debug.h"
 #include <linux/init.h>
+#include <linux/err.h>
+#include <linux/errname.h>
 #include <linux/bitops.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -359,10 +361,10 @@ static int applet_env_newindex(lua_State *L)
 	return 0;
 }
 
-static int applet_load(lua_State *L, struct lua_lsm_applet *applet)
+/* The bridge runs inside its own C closure and needs only shared. */
+static void applet_env_push(lua_State *L, struct lua_lsm_applet *applet,
+			    bool restricted)
 {
-	int err;
-
 	lua_newtable(L);			/* env */
 	lua_pushvalue(L, -1);
 	lua_replace(L, LUA_ENVIRONINDEX);
@@ -371,9 +373,6 @@ static int applet_load(lua_State *L, struct lua_lsm_applet *applet)
 	lua_pushlightuserdata(L, APPLET_KEY);
 	lua_pushlightuserdata(L, applet);
 	lua_settable(L, -3);			/* env.APPLET_KEY = applet */
-	*newtask_nomain(L) = current;
-	lua_setfield(L, -2, "current");		/* env.current = current */
-
 	lua_newtable(L);			/* shared table */
 	lua_createtable(L, 0, 2);		/* shared metatable */
 	lua_pushcfunction(L, shared_dict_index);
@@ -383,6 +382,12 @@ static int applet_load(lua_State *L, struct lua_lsm_applet *applet)
 	lua_setmetatable(L, -2);		/* setmetatable(shared, mt) */
 	lua_setfield(L, -2, "shared");		/* env.shared = shared */
 
+	if (restricted)
+		return;
+
+	*newtask_nomain(L) = current;
+	lua_setfield(L, -2, "current");
+
 	/* setmetatable(env, { __index = _G, __newindex = func }) */
 	lua_createtable(L, 0, 2);		/* metatable */
 	lua_pushvalue(L, LUA_GLOBALSINDEX);
@@ -390,6 +395,13 @@ static int applet_load(lua_State *L, struct lua_lsm_applet *applet)
 	lua_pushcfunction(L, applet_env_newindex);
 	lua_setfield(L, -2, "__newindex");	/* metatable.__newindex = func */
 	lua_setmetatable(L, -2);		/* setmetatable(env, metatable) */
+}
+
+static int applet_load(lua_State *L, struct lua_lsm_applet *applet)
+{
+	int err;
+
+	applet_env_push(L, applet, false);
 
 	lua_pushcfunction(L, lua_traceback);
 	err = luaL_loadbuffer_wrap(L, applet->chunk,
@@ -421,6 +433,263 @@ static int applet_load(lua_State *L, struct lua_lsm_applet *applet)
 	lua_remove(L, -2);			/* remove env */
 	/* NO error, only _M is returned */
 	return 0;
+}
+
+static int lua_lsm_errno_from_errname(const char *name)
+{
+	int nr;
+
+	if (!name)
+		return -EIO;
+
+	/* kvcache_result() reports the canonical string produced by errname(). */
+	for (nr = 1; nr <= MAX_ERRNO; nr++) {
+		const char *candidate = errname(-nr);
+
+		if (candidate && !strcmp(candidate, name))
+			return -nr;
+	}
+
+	return -EIO;
+}
+
+struct shdict_call_ctx {
+	const struct lua_lsm_shdict_request *request;
+	struct lua_lsm_applet *applet;
+	char *result;
+	size_t result_size;
+	size_t result_len;
+	int err;
+};
+
+/* Every allocating Lua operation, including setup, runs under lua_cpcall. */
+static int shdict_call_protected(lua_State *L)
+{
+	struct shdict_call_ctx *ctx = lua_touserdata(L, 1);
+	const struct lua_lsm_shdict_request *request = ctx->request;
+	const char *method;
+	const char *value;
+	size_t value_len;
+	int nargs;
+	int err;
+
+	/* Resolve the named dictionary without evaluating user-supplied code. */
+	applet_env_push(L, ctx->applet, true);
+	lua_getfield(L, -1, "shared");
+	lua_pushstring(L, request->dict);
+	lua_gettable(L, -2);
+	if (lua_type(L, -1) != LUA_TUSERDATA) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	switch (request->op) {
+	case LUA_LSM_SHDICT_SET:
+	case LUA_LSM_SHDICT_DELETE:
+		method = "set";
+		nargs = 3;
+		break;
+	case LUA_LSM_SHDICT_GET:
+		method = "get";
+		nargs = 2;
+		break;
+	case LUA_LSM_SHDICT_INCR:
+		method = "incr";
+		nargs = 3;
+		break;
+	default:
+		err = -EINVAL;
+		goto out;
+	}
+
+	lua_getfield(L, -1, method);
+	if (!lua_isfunction(L, -1)) {
+		err = -EIO;
+		goto out;
+	}
+	lua_pushvalue(L, -2);		/* self: shared.<dict> */
+	lua_pushstring(L, request->key);
+
+	if (request->op == LUA_LSM_SHDICT_DELETE) {
+		lua_pushnil(L);
+	} else if (request->op == LUA_LSM_SHDICT_INCR) {
+		lua_pushnumber(L, request->value.number);
+	} else if (request->op == LUA_LSM_SHDICT_SET) {
+		switch (request->type) {
+		case LUA_LSM_SHDICT_BOOLEAN:
+			lua_pushboolean(L, request->value.boolean);
+			break;
+		case LUA_LSM_SHDICT_NUMBER:
+			lua_pushnumber(L, request->value.number);
+			break;
+		case LUA_LSM_SHDICT_STRING:
+			lua_pushlstring(L, request->value.string.data,
+					request->value.string.len);
+			break;
+		default:
+			err = -EINVAL;
+			goto out;
+		}
+	}
+
+	/*
+	 * Shared methods return either one value or (nil, errname). Request two
+	 * results so the bridge does not discard the error reported by kvcache.
+	 */
+	lua_call(L, nargs, 2);
+	if (!lua_isnil(L, -1)) {
+		if (!lua_isstring(L, -1)) {
+			err = -EIO;
+			goto out;
+		}
+		err = lua_lsm_errno_from_errname(lua_tostring(L, -1));
+		goto out;
+	}
+
+	switch (lua_type(L, -2)) {
+	case LUA_TNIL:
+		err = request->op == LUA_LSM_SHDICT_GET ? -ENOENT : -EIO;
+		break;
+	case LUA_TBOOLEAN:
+		value = lua_toboolean(L, -2) ? "true" : "false";
+		value_len = strlen(value);
+		goto copy_result;
+	case LUA_TNUMBER:
+	case LUA_TSTRING:
+		value = lua_tolstring(L, -2, &value_len);
+copy_result:
+		if (value_len > ctx->result_size) {
+			err = -E2BIG;
+			break;
+		}
+		memcpy(ctx->result, value, value_len);
+		ctx->result_len = value_len;
+		err = 0;
+		break;
+	default:
+		err = -EOPNOTSUPP;
+		break;
+	}
+
+out:
+	ctx->err = err;
+	return 0;
+}
+
+int lua_lsm_shdict_call(const struct lua_lsm_shdict_request *request,
+			char *result, size_t result_size,
+			size_t *result_len)
+{
+	struct shdict_call_ctx ctx = {
+		.request = request,
+		.result = result,
+		.result_size = result_size,
+		.err = -EIO,
+	};
+	struct lua_lsm_applet *applet;
+	lua_State *L;
+	int top, status, idx;
+
+	*result_len = 0;
+	L = lvm_get();
+	if (!L)
+		return -ENOMEM;
+	top = lua_gettop(L);
+	/* Never acquire applets_mutex inside this SRCU section: unregister
+	 * holds that mutex while waiting for these readers to finish.
+	 */
+	idx = srcu_read_lock(&applets_ss);
+	list_for_each_entry_srcu(applet, &lsm_applets, list,
+				 srcu_read_lock_held(&applets_ss)) {
+		if (!strcmp(applet->name, request->applet)) {
+			ctx.applet = applet;
+			break;
+		}
+	}
+	if (!ctx.applet) {
+		ctx.err = -ENOENT;
+		goto out;
+	}
+	if (READ_ONCE(ctx.applet->state) != LAS_STATE_LIVE) {
+		ctx.err = -ESHUTDOWN;
+		goto out;
+	}
+	status = lua_cpcall(L, shdict_call_protected, &ctx);
+	if (status) {
+		switch (status) {
+		case LUA_ERRMEM:
+			ctx.err = -ENOMEM;
+			break;
+		case LUA_ERRRUN:
+			ctx.err = -ENOEXEC;
+			break;
+		case LUA_ERRERR:
+			ctx.err = -EFAULT;
+			break;
+		default:
+			ctx.err = -EINVAL;
+		}
+	}
+out:
+	lua_settop(L, top);
+	srcu_read_unlock(&applets_ss, idx);
+	lvm_put(L);
+	if (!ctx.err)
+		*result_len = ctx.result_len;
+	return ctx.err;
+}
+
+int lua_lsm_shdict_dump(char *buf, size_t size, size_t *result_len)
+{
+	struct applet_shdict **dicts;
+	struct applet_shdict *shdict;
+	struct lua_lsm_applet *applet;
+	unsigned long flags;
+	size_t count;
+	size_t i, pos = 0;
+	int idx, err = 0;
+
+	*result_len = 0;
+	idx = srcu_read_lock(&applets_ss);
+
+	list_for_each_entry_srcu(applet, &lsm_applets, list,
+				 srcu_read_lock_held(&applets_ss)) {
+		if (READ_ONCE(applet->state) != LAS_STATE_LIVE)
+			continue;
+
+		count = atomic_read(&applet->shdict_count);
+		if (!count)
+			continue;
+		dicts = kmalloc_array(count, sizeof(*dicts), GFP_KERNEL);
+		if (!dicts) {
+			err = -ENOMEM;
+			break;
+		}
+
+		i = 0;
+		spin_lock_irqsave(&applet->shdict_lock, flags);
+		list_for_each_entry(shdict, &applet->shdicts, list) {
+			if (i == count)
+				break;
+			dicts[i++] = shdict;
+		}
+		spin_unlock_irqrestore(&applet->shdict_lock, flags);
+		count = i;
+
+		for (i = 0; i < count; i++) {
+			err = kvcache_dump(&dicts[i]->dict, applet->name,
+					   dicts[i]->name, buf, size, &pos);
+			if (err)
+				break;
+		}
+		kfree(dicts);
+		if (err)
+			break;
+	}
+	srcu_read_unlock(&applets_ss, idx);
+	if (!err)
+		*result_len = pos;
+	return err;
 }
 
 static int lua_applets_index(lua_State *L)
@@ -550,6 +819,8 @@ static const char * const lvm_blocked_globals[] = {
 	"gcinfo",
 };
 
+static char traceback_key;
+
 static int lvm_pmain(lua_State *L)
 {
 	int i;
@@ -590,15 +861,10 @@ static int lvm_pmain(lua_State *L)
 	lua_pushcfunction(L, ll_require);
 	lua_setglobal(L, "require");
 
-	/*
-	 * Always keep the following four immutable fields on the stack,
-	 * to avoid rebuilding this argument on repeated LSM calls.
-	 *
-	 * stack: [traceback, thread, env, _APPLETS]
-	 */
+	/* lua_cpcall discards results; keep the closure rooted until setup ends. */
+	lua_pushlightuserdata(L, &traceback_key);
 	lua_pushcfunction(L, lua_traceback);
-	lua_pushthread(L);
-	lua_getfenv(L, -1);			/* save thread.fenv */
+	lua_rawset(L, LUA_REGISTRYINDEX);
 
 	/* build _APPLETS table with metatable */
 	lua_newtable(L);			/* _APPLETS table */
@@ -610,8 +876,7 @@ static int lvm_pmain(lua_State *L)
 	lua_pushvalue(L, -1);
 	lua_setfield(L, LUA_REGISTRYINDEX, "_APPLETS");
 
-	/* return four immutable fields */
-	return 4;
+	return 0;
 }
 
 static int lua_state_alloc(struct lvm_state *lvm)
@@ -627,16 +892,20 @@ static int lua_state_alloc(struct lvm_state *lvm)
 	lua_atpanic(L, lvm_panic);
 	lua_gc(L, LUA_GCSTOP, 0);
 
-	lua_pushcfunction(L, lvm_pmain);
-	status = lua_pcall(L, 0, 4, 0);
+	status = lua_cpcall(L, lvm_pmain, NULL);
 	if (status != 0) {
-		__log_err("pcall: status = %d, top = %d, %s\n",
-			  status, lua_gettop(L), lua_tostring(L, -1));
-
+		__log_err("VM initialization failed: status = %d\n", status);
 		lua_close(L);
 		lvm->L = NULL;
-		return -EFAULT;
+		return status == LUA_ERRMEM ? -ENOMEM : -EFAULT;
 	}
+
+	/* Restore the four permanent hook slots without allocating a closure. */
+	lua_pushlightuserdata(L, &traceback_key);
+	lua_rawget(L, LUA_REGISTRYINDEX);
+	lua_pushthread(L);
+	lua_getfenv(L, -1);
+	lua_getfield(L, LUA_REGISTRYINDEX, "_APPLETS");
 
 	lvm_stats_vmalloc();
 	return 0;
@@ -889,22 +1158,23 @@ err_free_lua:
 static int lvm_remove_applet(lua_State *L, struct lua_lsm_applet *applet)
 {
 	int err = -ENOENT;
-	/* registry._APPLETS[modname] = nil */
+	/* Called with task_call_func's raw scheduler locks held. Do not intern a
+	 * new applet-name string or run GC here: either can enter the allocator.
+	 * _APPLETS is already interned by lvm_pmain. Reuse an existing table key
+	 * and leave collection of unreachable objects to normal VM GC/destruction.
+	 */
 	lua_getfield(L, LUA_REGISTRYINDEX, "_APPLETS");
 	if (lua_istable(L, -1)) {
-		lua_pushstring(L, applet->name);
-		lua_rawget(L, -2);
-		if (lua_istable(L, -1)) {
-			lua_pop(L, 1);
-
-			lua_pushstring(L, applet->name);
-			lua_pushnil(L);
-			lua_rawset(L, -3);
-
-			/* performs a full garbage-collection cycle. */
-			lua_gc(L, LUA_GCCOLLECT, 0);
-			err = 0;
-		} else {
+		lua_pushnil(L);
+		while (lua_next(L, -2)) {
+			if (lua_type(L, -2) == LUA_TSTRING && lua_istable(L, -1) &&
+			    !strcmp(lua_tostring(L, -2), applet->name)) {
+				lua_pop(L, 1); /* keep the already-interned key */
+				lua_pushnil(L);
+				lua_rawset(L, -3);
+				err = 0;
+				break;
+			}
 			lua_pop(L, 1);
 		}
 	}
@@ -920,6 +1190,10 @@ static int task_remove_applet(struct task_struct *task, void *arg)
 
 	if (task_curr(task) && task != current)
 		return -EBUSY;
+
+	/* Never allocate a VM under task_call_func() scheduler locks. */
+	if (!READ_ONCE(lua_lsm_task(task)->lvm.L))
+		return -ENOENT;
 
 	L = lvm_get_from_task(task, true);
 	if (!L)
