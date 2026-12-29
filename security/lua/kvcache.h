@@ -20,6 +20,18 @@
 
 struct lua_lsm_applet;
 
+/*
+ * Immutable, reference-counted string value.  The payload is copied out of
+ * the Lua state at allocation time, so a node never retains a pointer into
+ * a VM stack. Nodes only exchange string references; the old value is
+ * recycled once the last concurrent reader drops it.
+ */
+struct kvcache_string {
+	atomic_t refcount;
+	size_t len;
+	char data[];
+};
+
 struct kvcache_node {
 	const char *key;
 	struct lua_lsm_applet *applet;
@@ -31,6 +43,7 @@ struct kvcache_node {
 		int b;
 		lua_Number n;
 		void *p;
+		struct kvcache_string *s;
 	};
 	RB_ENTRY(kvcache_node) node;
 	struct list_head applist;
@@ -49,6 +62,8 @@ void kvcache_stats_show(struct seq_file *m);
 #endif
 
 int kvcache_applet_nodes_gc(struct lua_lsm_applet *applet);
+int kvcache_dump(struct kvcache_dict *dict, const char *applet_name,
+		 const char *dict_name, char *buf, size_t size, size_t *pos);
 void kvcache_dict_free(struct kvcache_dict *dict);
 void kvcache_dict_init(struct kvcache_dict *dict);
 
