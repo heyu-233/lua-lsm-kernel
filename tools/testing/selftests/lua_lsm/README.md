@@ -143,6 +143,10 @@ sh /tests/shdict_lifecycle.sh
 LIFECYCLE_ROUNDS=5 sh /tests/shdict_lifecycle.sh
 ```
 
+Each round starts a short-lived child that must see the policy deny its
+file open with `EPERM`. The child exits with the applet loaded. Waiting for
+it reaps the child but does not force completion of deferred task cleanup.
+
 Two writers, one getter, one fresh-snapshot enumerator and one file-open
 worker each use their own file descriptors. Before unregister starts, every
 worker must finish at least 100 operations and the hook must deny its test
@@ -372,3 +376,26 @@ Lua-error tests separate from assertions about unexpected Lua tracebacks.
 Performance mode is `perf`, uses the normal kernel, and runs both benchmark
 programs; do three A/B pairs in A-B, B-A, A-B order with identical config and
 test binaries. Keep all raw logs, CSV, configuration and image checksums.
+
+### Check applet list traversal at task exit
+
+In a separate debug build, after merging `config.debug` and before
+`olddefconfig`, enable list checks. `CONFIG_PROVE_RCU` alone is insufficient.
+
+```sh
+"$kernel/scripts/config" --file "$run/out/.config" -e RCU_EXPERT -e PROVE_RCU_LIST
+```
+
+Run `olddefconfig` and rebuild the image as above, then check the effective
+configuration and run the single-vCPU regression:
+
+```sh
+grep -x CONFIG_PROVE_RCU_LIST=y "$run/out/.config"
+QEMU_MEMORY=2G sh "$kernel/tools/testing/selftests/lua_lsm/run_qemu.sh" \
+  "$run/out/arch/riscv/boot/Image" "$run/rootfs.cpio.gz" "$run/list.log" full 1 10
+```
+
+Keep the standard two-vCPU debug run for concurrency coverage. On this RV64
+base, enabling the extra list checks with two vCPUs also reports early boot
+warnings in lockdep and kprobes before the tests start. The runner rejects
+those diagnostics; do not filter them out.

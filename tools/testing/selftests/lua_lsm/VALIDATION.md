@@ -1,5 +1,21 @@
 # Lua-LSM Task 2 validation
 
+## Task exit and applet accounting — 2026-12-30
+
+- RV64, one vCPU, Generic KASAN, lockdep and PROVE_RCU_LIST: with the
+  same test initramfs, kernel `1232318e00` reported an unprotected SRCU
+  walk at security/lua/lsm.c:741. The guest tests succeeded but the host
+  runner correctly failed. With the fix the full suite passed, including
+  10 teardown/reload rounds, with no kernel diagnostics.
+- Normal RV64 kernels passed the full suite on one and two vCPUs with
+  20 teardown/reload rounds each. The standard two-vCPU KASAN/lockdep
+  build also passed 10 rounds. Each round now checks that a child sees
+  EPERM when opening the protected file before exiting.
+- The additional two-vCPU PROVE_RCU_LIST run is **not a pass**. The
+  applet warning disappeared and all 10 rounds completed, but the runner
+  rejected boot warnings in kernel/locking/lockdep.c and kernel/kprobes.c
+  present both before and after the fix.
+
 ## v7.4 applet migration — 2026-12-29
 
 Base: openanolis/lua-lsm-kernel `023dca2687`. The old comparison image

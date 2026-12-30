@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../kselftest.h"
@@ -273,6 +274,24 @@ static int wait_progress(struct worker *workers, enum phase stage)
 	return -ETIMEDOUT;
 }
 
+/* Exercise task_blob_free() with a loaded applet, not just empty VMs. */
+static int exit_loaded_task(void)
+{
+	int status;
+	pid_t child = fork();
+
+	if (child < 0)
+		return -errno;
+	if (!child) {
+		int fd = open(FIXTURE, O_RDONLY);
+
+		_exit(fd < 0 && errno == EPERM ? 0 : 1);
+	}
+	if (waitpid(child, &status, 0) < 0)
+		return -errno;
+	return WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : -EIO;
+}
+
 static int run_round(const char *policy)
 {
 	struct worker workers[WORKERS] = {};
@@ -301,6 +320,9 @@ static int run_round(const char *policy)
 	if (!ret)
 		ret = request(fd, "set " MODULE " runtime churn hex 610062\n", "true");
 	close(fd);
+	if (ret)
+		goto cleanup;
+	ret = exit_loaded_task();
 	if (ret)
 		goto cleanup;
 	/* Keep copied responses alive across node retirement and module removal. */

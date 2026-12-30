@@ -576,6 +576,19 @@ out:
 	return 0;
 }
 
+/* The caller must hold applets_ss until it is done with the result. */
+static struct lua_lsm_applet *applet_lookup_srcu(const char *name)
+{
+	struct lua_lsm_applet *applet;
+
+	list_for_each_entry_srcu(applet, &lsm_applets, list,
+				 srcu_read_lock_held(&applets_ss)) {
+		if (!strcmp(applet->name, name))
+			return applet;
+	}
+	return NULL;
+}
+
 int lua_lsm_shdict_call(const struct lua_lsm_shdict_request *request,
 			char *result, size_t result_size,
 			size_t *result_len)
@@ -586,7 +599,6 @@ int lua_lsm_shdict_call(const struct lua_lsm_shdict_request *request,
 		.result_size = result_size,
 		.err = -EIO,
 	};
-	struct lua_lsm_applet *applet;
 	lua_State *L;
 	int top, status, idx;
 
@@ -599,13 +611,7 @@ int lua_lsm_shdict_call(const struct lua_lsm_shdict_request *request,
 	 * holds that mutex while waiting for these readers to finish.
 	 */
 	idx = srcu_read_lock(&applets_ss);
-	list_for_each_entry_srcu(applet, &lsm_applets, list,
-				 srcu_read_lock_held(&applets_ss)) {
-		if (!strcmp(applet->name, request->applet)) {
-			ctx.applet = applet;
-			break;
-		}
-	}
+	ctx.applet = applet_lookup_srcu(request->applet);
 	if (!ctx.applet) {
 		ctx.err = -ENOENT;
 		goto out;
@@ -731,6 +737,8 @@ static int lua_applets_index(lua_State *L)
 static void lua_applets_free(struct task_struct *task, lua_State *L)
 {
 	struct lua_lsm_applet *applet;
+	const char *name;
+	int idx;
 
 	lua_getfield(L, LUA_REGISTRYINDEX, "_APPLETS");
 	if (!lua_istable(L, -1)) {
@@ -738,17 +746,28 @@ static void lua_applets_free(struct task_struct *task, lua_State *L)
 		return;
 	}
 
-	list_for_each_entry_srcu(applet, &lsm_applets, list,
-				srcu_read_lock_held(&applets_ss)) {
-		lua_pushstring(L, applet->name);
-		lua_rawget(L, -2);
-		if (lua_istable(L, -1)) {
+	/*
+	 * Task teardown runs outside hook dispatch, possibly in an RCU
+	 * callback. Walk the VM's existing keys instead of interning new
+	 * names here. Even a GOING applet needs its load count dropped.
+	 */
+	lua_pushnil(L);
+	while (lua_next(L, -2)) {
+		if (!lua_istable(L, -1) || lua_type(L, -2) != LUA_TSTRING) {
+			lua_pop(L, 1);
+			continue;
+		}
+		lua_pop(L, 1); /* Keep the key for lua_next(). */
+		name = lua_tostring(L, -1);
+		idx = srcu_read_lock(&applets_ss);
+		applet = applet_lookup_srcu(name);
+		if (applet) {
 			atomic_dec(&applet->nloaded);
 			__log_info("<%s>: %d-%d freed applet <%s>, nloaded = %d\n",
 				   task->comm, task_tgid_nr(task), task_pid_nr(task),
 				   applet->name, atomic_read(&applet->nloaded));
 		}
-		lua_pop(L, 1);
+		srcu_read_unlock(&applets_ss, idx);
 	}
 	lua_pop(L, 1);
 }
